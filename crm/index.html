@@ -764,7 +764,11 @@ async function unpack(rec, withFile){
 async function dbAll(store){
   const raw = await rawAll(store);
   const out = [];
-  for(const r of raw) if(!r.del) out.push(await unpack(r, false));   // Dateien bleiben auf der Platte
+  for(const r of raw) if(!r.del){
+    const meta = await unpack(r, false);                               // Dateien bleiben auf der Platte
+    if(store === "docs") meta.ohneDatei = !(r.blob || r.fct);
+    out.push(meta);
+  }
   return out;
 }
 const dbGet = async (store, key, withFile=true) => {
@@ -3124,7 +3128,10 @@ function viewVergleich(){
     ${tarif ? `<div class="grid g4" style="margin-top:12px">
       <div><label>Steuerfuss Kanton %</label><input class="num" id="stFussK" value="${esc(st.fussKanton)}"></div>
       <div><label>Steuerfuss Gemeinde %</label><input class="num" id="stFussG" value="${esc(st.fussGemeinde)}"></div>
-      <div><label>Steuerfuss Kirche %</label><input class="num" id="stFussKi" value="${esc(st.fussKirche)}"></div>
+      <div><label>Steuerfuss Kirche % <select id="stKonf" style="width:auto;display:inline-block;padding:2px 4px;font-size:12px">
+          ${[["keine","keine Kirche"],["ev.-ref.","ev.-ref."],["röm.-kath.","röm.-kath."]].map(([k, l]) =>
+            `<option value="${k}" ${(st.konfession || "keine") === k ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        <input class="num" id="stFussKi" value="${esc(st.fussKirche)}"></div>
       <div><label>&nbsp;</label><button id="stFuessePreset" ${kt && st.gemeinde && (kt.gemeinden||{})[st.gemeinde] ? "" : "disabled"}>Steuerfüsse der Gemeinde übernehmen</button></div>
     </div>
     <div class="grid g4" style="margin-top:12px">
@@ -3242,7 +3249,14 @@ function viewVergleich(){
   if($("#stGrenz")) $("#stGrenz").onchange = e => patchStat({ grenzsatz:vglNum(e.target.value) });
   if($("#stFuessePreset")) $("#stFuessePreset").onclick = () => {
     const g = (kt?.gemeinden || {})[v.stat.gemeinde]; if(!g) return toast("Für diese Gemeinde ist kein Steuerfuss hinterlegt");
-    patchStat({ fussKanton:kt.steuerfussKanton, fussGemeinde:g.gemeinde });
+    patchStat({ fussKanton:kt.steuerfussKanton, fussGemeinde:g.gemeinde, fussKirche:(g.kirche || {})[v.stat.konfession || "keine"] || 0 });
+  };
+  /* Konfession: Kirchensteuerfuss der Gemeinde übernehmen (falls hinterlegt) */
+  if($("#stKonf")) $("#stKonf").onchange = e => {
+    const konf = e.target.value, g = (kt?.gemeinden || {})[v.stat.gemeinde];
+    const fuss = konf === "keine" ? 0 : (g?.kirche || {})[konf];
+    patchStat({ konfession:konf, ...(fuss !== undefined ? { fussKirche:fuss } : {}) });
+    if(konf !== "keine" && fuss === undefined) toast("Für diese Gemeinde ist kein Kirchensteuerfuss hinterlegt – bitte von Hand eintragen");
   };
 
   $$(".vgl-in").forEach(inp => inp.onchange = async () => {
@@ -3470,9 +3484,12 @@ async function vglApplyScan(v, seite, c){
 /* Das eingelesene PDF zusätzlich im Dossier des Jahres ablegen. */
 async function vglInsDossier(file, c, jahr){
   const t = DT.steuererklaerung;
+  /* Dieselbe Datei nicht zweimal ablegen */
+  const hash = await dateiHash(file);
+  if(S.docs.some(d => d.clientId === c.id && (d.hash === hash || (d.quellHashes || []).includes(hash)))) return;
   const doc = { id:uid(), clientId:c.id, jahr:String(jahr), origName:file.name, size:file.size,
                 docType:t.id, register:t.reg, ziffer:zifferFor(t.id, c.kanton), unsicher:false,
-                blob:file, newName:file.name, added:new Date().toISOString() };
+                blob:file, newName:file.name, added:new Date().toISOString(), hash };
   doc.istPdf = /\.pdf$/i.test(file.name);
   doc.newName = buildName(doc, c);
   await dbPut("docs", doc);
@@ -3493,7 +3510,7 @@ function vglBindDrop(c, jahr){
   ["dragleave","drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
   drop.addEventListener("drop", e => nimm([...e.dataTransfer.files]));
   $("#vglPick") && ($("#vglPick").onclick = () => $("#vglFile").click());
-  $("#vglFile") && ($("#vglFile").onchange = e => nimm([...e.target.files]));
+  $("#vglFile") && ($("#vglFile").onchange = e => { const f = [...e.target.files]; e.target.value = ""; nimm(f); });
 }
 /* Anzeige der Drop-Zone (identisch in beiden Zuständen). */
 const vglDropHtml = () => `
@@ -3563,7 +3580,15 @@ function vglBindScan(v, c){
    5) OBERFLÄCHE
    ================================================================== */
 const M = () => $("#main");
-function go(view, opts={}){
+/* Ungespeicherte Kundendaten nicht stillschweigend verwerfen. */
+function verlassenOk(ziel){
+  if(S.view !== "client" || ziel === "client") return true;
+  if(S.formDirty && !confirmBox("Die Änderungen am Kunden sind noch nicht gespeichert.\n\nSeite trotzdem verlassen? (Änderungen gehen verloren)")) return false;
+  S.formDirty = false; S.neuerKunde = null;
+  return true;
+}
+function go(view, opts={}, ausVerlauf = false){
+  if(!verlassenOk(view)){ $$("#nav button").forEach(b => b.classList.toggle("active", b.dataset.view === (S.view === "client" ? "clients" : S.view))); return; }
   S.view = view;
   if(opts.clientId !== undefined) S.clientId = opts.clientId;
   if(opts.jahr !== undefined) S.jahr = opts.jahr;
@@ -3573,7 +3598,14 @@ function go(view, opts={}){
     (view === "invoice" && b.dataset.view === "invoices")));
   render();
   window.scrollTo(0,0);
+  /* Browser-Zurück-Taste: jede Seite als Schritt im Verlauf */
+  if(!ausVerlauf) try{ history.pushState({ view, clientId:S.clientId, jahr:S.jahr, invoiceId:S.invoiceId }, ""); }catch(e){}
 }
+window.addEventListener("popstate", e => {
+  const z = e.state; if(!z || !z.view || SEC.locked) return;
+  if(!verlassenOk(z.view)){ try{ history.pushState({ view:S.view, clientId:S.clientId, jahr:S.jahr, invoiceId:S.invoiceId }, ""); }catch(err){} return; }
+  go(z.view, { clientId:z.clientId, jahr:z.jahr, invoiceId:z.invoiceId }, true);
+});
 function render(){
   const v = { dashboard:viewDashboard, clients:viewClients, client:viewClient, dossier:viewDossier,
               vergleich:viewVergleich, converter:viewConverter, invoices:viewInvoices, invoice:viewInvoice,
@@ -3621,6 +3653,7 @@ function viewDashboard(){
     <div class="kpi"><b>${chf(S.invoices.filter(i => ["offen","gemahnt"].includes(i.status))
         .reduce((a,i) => a + invSum(i).total, 0))}</b><span>Offene Forderungen CHF</span></div>
   </div>
+  ${backupHinweis()}
   ${S.clients.length === 0 ? `<div class="empty"><h3>Noch keine Kunden erfasst</h3>
       <p class="small">Erfasse den ersten Kunden – Checkliste und Dokumentenstruktur entstehen automatisch.</p>
       <button class="btn-primary" id="btnNewClient2">+ Ersten Kunden anlegen</button></div>` : `
@@ -3646,6 +3679,7 @@ function viewDashboard(){
       <button id="qsMail">E-Mail-Vorlagen</button>
     </div></div>`;
   $("#dashYear").onchange = e => { S.settings.jahr = +e.target.value; saveSettings(); render(); };
+  $("#zumBackup") && ($("#zumBackup").onclick = () => { go("settings"); setTimeout(() => $("#expFull")?.scrollIntoView({ behavior:"smooth", block:"center" }), 50); });
   const nc = () => newClient();
   $("#btnNewClient").onclick = nc; if($("#btnNewClient2")) $("#btnNewClient2").onclick = nc;
   $("#qsClients").onclick = () => go("clients");
@@ -3655,6 +3689,15 @@ function viewDashboard(){
     tr.onclick = () => go("dossier", { clientId:tr.dataset.client, jahr:S.settings.jahr }));
 }
 
+/* Ohne Synchronisation liegen die Daten nur im Browser: nach 30 Tagen erinnern. */
+function backupHinweis(){
+  const echte = S.clients.filter(c => !c.demo).length;
+  if(!echte || S.settings.syncOn) return "";
+  const l = S.settings.letztesBackup, tage = l ? Math.floor((Date.now() - new Date(l)) / 86400000) : null;
+  if(tage !== null && tage < 30) return "";
+  return `<div class="hint warn no-print"><b>${tage === null ? "Noch kein Backup erstellt." : `Letztes Backup vor ${tage} Tagen.`}</b>
+    Alle Daten liegen nur in diesem Browser. <button class="btn-sm" id="zumBackup">Jetzt Backup erstellen</button></div>`;
+}
 /* ---------- Kundenliste ---------- */
 function viewClients(){
   const q = (S.search || "").toLowerCase();
@@ -3693,22 +3736,27 @@ async function newClient(){
               gemeinde:"", kanton:S.settings.kanton, email:"", telefon:"", geburtsdatum:"", ahv:"",
               zivilstand:"ledig", beruf:"", arbeitgeber:"", partner:{}, kinder:[], profil:{ unselbstaendig:true },
               honorar:"", notizen:"", created:today(), updated:today() };
-  S.clients.push(c); await dbPut("clients", c);
+  /* Erst beim Speichern anlegen – wer abbricht, hinterlässt keinen leeren Kunden. */
+  if(!verlassenOk("client")) return;
+  S.neuerKunde = c;
   go("client", { clientId:c.id });
 }
 
 /* ---------- Kunde bearbeiten ---------- */
 function viewClient(){
-  const c = clientById(S.clientId);
+  const neu = !clientById(S.clientId) && S.neuerKunde?.id === S.clientId;
+  const c = clientById(S.clientId) || (neu ? S.neuerKunde : null);
   if(!c) return go("clients");
+  S.formDirty = false;
   const f = (name, label, val, type="text", extra="") =>
     `<div><label>${label}</label><input name="${name}" type="${type}" value="${esc(val||"")}" ${extra}></div>`;
   M().innerHTML = `
   <div class="page-head">
-    <div><h1>${esc(clientName(c))}</h1><p>Mandat ${esc(c.mandat||"–")} · angelegt ${deAt(c.created)}</p></div>
+    <div><h1>${neu ? "Neuer Kunde" : esc(clientName(c))}</h1><p>${neu ? "Noch nicht gespeichert – erst «Speichern» legt den Kunden an."
+      : `Mandat ${esc(c.mandat||"–")} · angelegt ${deAt(c.created)}`}</p></div>
     <div class="row no-print">
-      <button id="toDossier" class="btn-teal">Dossier &amp; Checkliste</button>
-      <button id="del" class="btn-danger">Kunde löschen</button>
+      <button id="toDossier" class="btn-teal" ${neu ? "disabled" : ""}>Dossier &amp; Checkliste</button>
+      <button id="del" class="btn-danger" ${neu ? "disabled" : ""}>Kunde löschen</button>
     </div>
   </div>
   <form id="cform">
@@ -3773,10 +3821,24 @@ function viewClient(){
     </div>
   </form>`;
 
-  $("#addKid").onclick = async () => { (c.kinder = c.kinder||[]).push({ name:"", geburtsdatum:"", status:"im Haushalt" });
-    await dbPut("clients", c); render(); };
-  $$("[data-delkid]").forEach(b => b.onclick = async () => {
-    c.kinder.splice(+b.dataset.delkid,1); await dbPut("clients", c); render(); });
+  /* Eingaben ins Kundenobjekt übernehmen (ohne zu speichern) */
+  const formLesen = () => {
+    const fd = new FormData($("#cform")), get = n => (fd.get(n) || "").toString().trim();
+    ["mandat","anrede","vorname","name","strasse","plz","ort","gemeinde","kanton","email","telefon",
+     "geburtsdatum","ahv","zivilstand","beruf","arbeitgeber","honorar","notizen"].forEach(k => c[k] = get(k));
+    c.partner = { vorname:get("p_vorname"), name:get("p_name"), geburtsdatum:get("p_geburtsdatum"),
+                  ahv:get("p_ahv"), beruf:get("p_beruf"), arbeitgeber:get("p_arbeitgeber") };
+    (c.kinder||[]).forEach((k,i) => { k.name = get(`k_name_${i}`); k.geburtsdatum = get(`k_geb_${i}`); k.status = get(`k_status_${i}`); });
+    c.profil = {}; Object.keys(PROFILE_LABELS).forEach(k => { if(fd.get("pf_"+k)) c.profil[k] = true; });
+    if(c.partner.vorname || c.partner.name) c.profil.partner_erwerb = c.profil.partner_erwerb || !!fd.get("pf_partner_erwerb");
+  };
+  $("#cform").addEventListener("input", () => { S.formDirty = true; });
+  $("#cform").addEventListener("change", () => { S.formDirty = true; });
+  /* Kind hinzufügen/entfernen: bisherige Eingaben bleiben stehen (noch nicht gespeichert) */
+  $("#addKid").onclick = () => { formLesen(); (c.kinder = c.kinder||[]).push({ name:"", geburtsdatum:"", status:"im Haushalt" });
+    render(); S.formDirty = true; };
+  $$("[data-delkid]").forEach(b => b.onclick = () => {
+    formLesen(); c.kinder.splice(+b.dataset.delkid,1); render(); S.formDirty = true; });
   $("#cancel").onclick = () => go("clients");
   $("#toDossier").onclick = () => go("dossier", { clientId:c.id, jahr:S.settings.jahr });
   $("#del").onclick = async () => {
@@ -3795,18 +3857,15 @@ function viewClient(){
   };
   $("#cform").onsubmit = async e => {
     e.preventDefault();
-    const fd = new FormData(e.target), get = n => (fd.get(n) || "").toString().trim();
-    ["mandat","anrede","vorname","name","strasse","plz","ort","gemeinde","kanton","email","telefon",
-     "geburtsdatum","ahv","zivilstand","beruf","arbeitgeber","honorar","notizen"].forEach(k => c[k] = get(k));
-    c.partner = { vorname:get("p_vorname"), name:get("p_name"), geburtsdatum:get("p_geburtsdatum"),
-                  ahv:get("p_ahv"), beruf:get("p_beruf"), arbeitgeber:get("p_arbeitgeber") };
-    (c.kinder||[]).forEach((k,i) => { k.name = get(`k_name_${i}`); k.geburtsdatum = get(`k_geb_${i}`); k.status = get(`k_status_${i}`); });
-    c.profil = {}; Object.keys(PROFILE_LABELS).forEach(k => { if(fd.get("pf_"+k)) c.profil[k] = true; });
-    if(c.partner.vorname || c.partner.name) c.profil.partner_erwerb = c.profil.partner_erwerb || !!fd.get("pf_partner_erwerb");
+    formLesen();
+    if(!c.name && !c.vorname){ toast("Bitte mindestens Name oder Vorname eintragen"); return; }
     c.updated = today();
     await dbPut("clients", c);
+    if(!clientById(c.id)){ S.clients.push(c); S.neuerKunde = null; }
     S.clients.sort((a,b) => (a.name||"").localeCompare(b.name||""));
+    S.formDirty = false;
     toast("Gespeichert");
+    if(neu){ render(); return; }
     $("#saveHint").textContent = "Zuletzt gespeichert: " + new Date().toLocaleTimeString("de-CH");
   };
 }
@@ -3892,6 +3951,7 @@ function viewDossier(){
           <span class="spacer"></span>
           <button class="btn-sm btn-ghost no-print" data-na="${i.key}">${i.na ? "wieder aktivieren" : "nicht nötig"}</button>
           <button class="btn-sm btn-ghost no-print" data-note="${i.key}">Notiz</button>
+          ${i.custom ? `<button class="btn-sm btn-ghost no-print" data-xdel="${i.key}" title="Eigenen Punkt löschen">✕</button>` : ""}
         </div>`).join("")}`).join("")}
   </div>
 
@@ -3919,7 +3979,7 @@ function viewDossier(){
       ${docs.filter(d => (DT[d.docType]?.kat ?? 6) === n).sort((a,b) => a.newName.localeCompare(b.newName, "de", { numeric:true })).map(d => `
         <div class="doc-row">
           <div><div class="fn"><b>${esc(d.newName)}</b></div>
-               <div class="small">Original: ${esc(d.origName)} · ${kb(d.size)}${d.seiten > 1 ? ` · ${d.seiten} Seiten` : ""}${d.unsicher?' · <span class="badge warn">Zuordnung prüfen</span>':""}${
+               <div class="small">${d.ohneDatei ? '<span class="badge danger">Datei fehlt – ZIP-Backup einlesen</span> · ' : ""}Original: ${esc(d.origName)} · ${kb(d.size)}${d.seiten > 1 ? ` · ${d.seiten} Seiten` : ""}${d.unsicher?' · <span class="badge warn">Zuordnung prüfen</span>':""}${
                  bezFehlt(d).length ? ` · <span class="badge warn">Bezeichnung ergänzen: ${esc(bezFehlt(d).map(f => bezFeldLabel(d.docType, f).replace(/ CHF$/, "")).join(", "))}</span>` : ""}</div></div>
           <div class="small">${n} ${esc(DT[d.docType]?.titel || d.docType)}${d.ziffer && d.ziffer !== "–" ? " · Ziff. " + esc(d.ziffer) : ""}</div>
           <div class="no-print"><button class="btn-sm" data-redo="${d.id}">Bezeichnen</button></div>
@@ -3983,6 +4043,13 @@ function viewDossier(){
     const cur = list.find(i => i.key === b.dataset.note);
     const t = prompt("Notiz zu «" + cur.label + "»:", cur.note || "");
     if(t !== null){ await setChecklistItem(c.id, jahr, b.dataset.note, { note:t }); render(); } });
+  $$("[data-xdel]").forEach(b => b.onclick = async () => {
+    const cur = list.find(i => i.key === b.dataset.xdel);
+    if(!confirmBox(`Eigenen Punkt «${cur.label}» löschen?`)) return;
+    const d = await ensureDossier(c.id, jahr);
+    d.extra = (d.extra || []).filter(x => x.key !== b.dataset.xdel);
+    d.items = (d.items || []).filter(x => x.key !== b.dataset.xdel);
+    await dbPut("dossiers", d); render(); });
   $("#addItem").onclick = async () => {
     const label = prompt("Bezeichnung des zusätzlichen Punkts:"); if(!label) return;
     const d = await ensureDossier(c.id, jahr);
@@ -4381,6 +4448,8 @@ function viewConverter(){
      $("#n").onclick = () => newClient(); return; }
   const info = S.sortInfo;
   const ordnerAktiv = S.ordner && S.ordner.clientId === c.id;
+  /* Eine Belegliste gehört zu genau einem Kunden – nie beim falschen ablegen. */
+  const fremd = S.queue.length && S.queueClient && S.queueClient !== c.id ? clientById(S.queueClient) : null;
   M().innerHTML = `
   <div class="page-head">
     <div><h1>Dokumenten-Konverter</h1>
@@ -4422,7 +4491,10 @@ function viewConverter(){
       ${info.leer.length ? `<b>${info.leer.length} leere Seite(n) weggelassen:</b> ${esc(info.leer.join(", "))}<br>` : ""}
       ${info.duplikate.length ? `<b>${info.duplikate.length} Duplikat(e) nur einmal aufgenommen:</b> ${esc(info.duplikate.join(" · "))}` : ""}</div>` : ""}
   </div>
-  ${S.queue.length ? `<div class="card">
+  ${fremd ? `<div class="hint warn"><b>Die eingelesenen ${S.queue.length} Belege gehören zu ${esc(clientName(fremd))}</b>, nicht zu
+      ${esc(clientName(c))}. <button class="btn-sm" id="zuFremd">Zu ${esc(clientName(fremd))} wechseln</button>
+      <button class="btn-sm btn-ghost" id="fremdWeg">Liste verwerfen</button></div>` : ""}
+  ${S.queue.length && !fremd ? `<div class="card">
     <div class="card-head"><h3>Erkannt: ${S.queue.length} Belege – bitte kurz prüfen</h3>
       <div class="row"><button class="btn-ghost btn-sm" id="clearQ">Verwerfen</button>
         <button class="btn-primary" id="apply">${ordnerAktiv ? "Übernehmen und in Kundenordner schreiben" : "In Dossier übernehmen"}</button></div></div>
@@ -4469,12 +4541,20 @@ function viewConverter(){
     <button class="btn-teal btn-sm" id="toDos">Dossier öffnen</button></div>
     <p class="small">Zuordnung ändern, ZIP exportieren und Checkliste findest du im Dossier.</p></div>`;
 
-  $("#convClient").onchange = e => go("converter", { clientId:e.target.value, jahr });
+  $("#convClient").onchange = e => {
+    const zu = clientById(S.queueClient);
+    if(S.queue.length && S.queueClient && S.queueClient !== e.target.value){
+      if(!confirmBox(`Die eingelesenen ${S.queue.length} Belege gehören zu ${clientName(zu)}.\n\nListe verwerfen und zu ${clientName(clientById(e.target.value))} wechseln?`)){
+        e.target.value = c.id; return; }
+      S.queue = []; S.quellen.clear(); S.sortInfo = null; S.queueClient = null;
+    }
+    go("converter", { clientId:e.target.value, jahr });
+  };
   $("#convYear").onchange   = e => go("converter", { clientId:c.id, jahr:e.target.value });
   $("#toDos").onclick       = () => go("dossier", { clientId:c.id, jahr });
   $("#msgOk") && ($("#msgOk").onclick = () => { S.convMsg = ""; render(); });
   $("#pick").onclick        = () => $("#file").click();
-  $("#file").onchange       = e => intake([...e.target.files], jahr);
+  $("#file").onchange       = e => { const f = [...e.target.files]; e.target.value = ""; intake(f, jahr); };
   $("#ordnerPick") && ($("#ordnerPick").onclick = () => kundenordnerOeffnen(c, jahr));
   $("#gmailImport") && ($("#gmailImport").onclick = () => gmailImportDialog(c, jahr));
   const drop = $("#drop");
@@ -4498,7 +4578,7 @@ function viewConverter(){
   $$("[data-split]").forEach(b => b.onclick = () => { const [i, k] = b.dataset.split.split(":").map(Number);
     belegTrennen(i, k, c, jahr); render(); });
   $$("[data-pdel]").forEach(b => b.onclick = () => { const [i, k] = b.dataset.pdel.split(":").map(Number);
-    const q = S.queue[i]; q.teile.splice(k, 1); belegNeuLesen(q, c, jahr, false); render(); });
+    const q = S.queue[i]; q.teile.splice(k, 1); belegNeuLesen(q, c, jahr, false); fahrtkostenNeu(q, c); render(); });
   $$("[data-ocr]").forEach(b => b.onclick = async () => {
     const q = S.queue[+b.dataset.ocr], stat = $("#status"), src = S.quellen.get(q.teile[0].q);
     try{
@@ -4511,7 +4591,9 @@ function viewConverter(){
       render();
     }catch(e){ S.convMsg = e.message; stat.textContent = e.message; b.disabled = false; render(); }
   });
-  $("#clearQ") && ($("#clearQ").onclick = () => { S.queue = []; S.quellen.clear(); S.sortInfo = null; render(); });
+  $("#clearQ") && ($("#clearQ").onclick = () => { S.queue = []; S.quellen.clear(); S.sortInfo = null; S.queueClient = null; render(); });
+  $("#zuFremd") && ($("#zuFremd").onclick = () => go("converter", { clientId:S.queueClient, jahr }));
+  $("#fremdWeg") && ($("#fremdWeg").onclick = () => { S.queue = []; S.quellen.clear(); S.sortInfo = null; S.queueClient = null; render(); });
   $("#apply")  && ($("#apply").onclick  = () => applyQueue(c, jahr));
 }
 
@@ -4685,6 +4767,7 @@ function belegeZusammenfuegen(i, c){
   vor.teile.push(...q.teile);
   S.queue.splice(i, 1);
   belegNeuLesen(vor, c, vor.jahr, false);
+  fahrtkostenNeu(vor, c);
 }
 /* Beleg ab Seite k in einen neuen Beleg abtrennen. */
 function belegTrennen(i, k, c, jahr){
@@ -4692,6 +4775,12 @@ function belegTrennen(i, k, c, jahr){
   const rest = q.teile.splice(k);
   belegNeuLesen(q, c, jahr, true);
   S.queue.splice(i + 1, 0, neuerBeleg(rest, c, jahr));
+}
+/* Jahrestotal der Fahrtkosten aus den einzelnen Rechnungsseiten (jede Seite ihr Betrag). */
+function fahrtkostenNeu(q, c){
+  if(q.docType !== "fahrkosten" || q.teile.length < 2) return;
+  const summe = q.teile.reduce((a, t) => a + vglNum(bezAusText(t.text || "", "fahrkosten", c).betrag), 0);
+  if(summe) q.bez = { ...(q.bez || {}), betrag:String(Math.round(summe * 100) / 100) };
 }
 /* Monatliche ÖV-Abo-Rechnungen derselben Person zu EINEM Beleg mit Jahrestotal. */
 function fahrtkostenZusammenfassen(c){
@@ -4772,6 +4861,8 @@ function vermutlichDoppelt(c){
 async function intake(files, jahr){
   if(!files.length) return;
   const c = clientById(S.clientId) || {};
+  if(S.queue.length && S.queueClient && S.queueClient !== c.id){ toast("Zuerst die Belegliste des anderen Kunden übernehmen oder verwerfen"); return; }
+  S.queueClient = c.id;
   const setStat = m => { const el = $("#status"); if(el) el.textContent = m; };
   S.sortInfo = S.sortInfo || neueSortInfo();
   /* Identische Dateien nur einmal – auch gegenüber bereits Abgelegtem. */
@@ -4861,6 +4952,7 @@ async function belegBauen(q){
 }
 
 async function applyQueue(c, jahr){
+  if(S.queueClient && S.queueClient !== c.id){ toast("Diese Belege gehören zu einem anderen Kunden"); return; }
   const years = new Set(), proJahr = {}, offen = [], neueIds = [];
   const ablageZeit = new Date().toISOString();         // ein Zeitpunkt, Reihenfolge über "reihe"
   let fehler = null;
@@ -4916,7 +5008,7 @@ async function applyQueue(c, jahr){
     }catch(e){ ordnerMeldung = "Schreiben in den Kundenordner fehlgeschlagen: " + e.message; }
   }
   S.sortBericht = sortBerichtErstellen(c, hauptJahr, neueIds, S.sortInfo, ordnerMeldung);
-  if(!offen.length){ S.quellen.clear(); S.sortInfo = null; }
+  if(!offen.length){ S.quellen.clear(); S.sortInfo = null; S.queueClient = null; }
   toast(`${n} Dokumente abgelegt`);
   go("dossier", { clientId:c.id, jahr:hauptJahr });
 }
@@ -4980,10 +5072,12 @@ const INV_STATUS = [["entwurf","Entwurf","grey"],["offen","Offen",""],["gemahnt"
                     ["bezahlt","Bezahlt","ok"],["storniert","Storniert","grey"]];
 const IST = Object.fromEntries(INV_STATUS.map(x => [x[0], x]));
 const posBetrag = p => (+p.menge || 0) * (+p.ansatz || 0);
+/* Total auf 5 Rappen gerundet (Schweizer Rechnungspraxis, auch im QR-Zahlteil). */
 function invSum(inv){
   const netto = (inv.positionen || []).reduce((a,p) => a + posBetrag(p), 0);
-  const mwst = netto * (+inv.mwstSatz || 0) / 100;
-  return { netto, mwst, total: netto + mwst };
+  const mwst = Math.round(netto * (+inv.mwstSatz || 0)) / 100;
+  const roh = netto + mwst, total = Math.round(roh * 20) / 20;
+  return { netto, mwst, rundung: Math.round((total - roh) * 100) / 100, total };
 }
 const invOf = (clientId, jahr) => S.invoices.filter(i => i.clientId === clientId
   && (jahr === undefined || String(i.jahr) === String(jahr)));
@@ -5073,7 +5167,7 @@ function viewInvoice(){
       <select id="invStatus" style="width:auto">${INV_STATUS.map(x =>
         `<option value="${x[0]}" ${inv.status===x[0]?"selected":""}>${x[1]}</option>`).join("")}</select>
       <button id="invQrPdf" class="btn-primary">Rechnung als PDF (mit QR-Zahlteil)</button>
-      <button id="invPrint">Drucken</button>
+      <button id="invPrint" title="Druckt die Rechnung ohne QR-Zahlteil – für den Zahlteil «Rechnung als PDF» verwenden">Drucken (ohne QR)</button>
       <button id="invMail" class="btn-teal">Per E-Mail</button>
       <button id="invDel" class="btn-danger">Löschen</button>
     </div>
@@ -5135,6 +5229,7 @@ function viewInvoice(){
         <td class="num">${chf(p.ansatz||0)}</td><td class="num">${chf(posBetrag(p))}</td></tr>`).join("")}
         <tr><td colspan="3" class="num"><b>Zwischentotal</b></td><td class="num"><b>${chf(sum.netto)}</b></td></tr>
         ${inv.mwstSatz ? `<tr><td colspan="3" class="num">MwSt ${esc(inv.mwstSatz)}%</td><td class="num">${chf(sum.mwst)}</td></tr>` : ""}
+        ${sum.rundung ? `<tr><td colspan="3" class="num">Rundung</td><td class="num">${chf(sum.rundung)}</td></tr>` : ""}
         <tr><td colspan="3" class="num"><b>Total</b></td><td class="num"><b>CHF ${chf(sum.total)}</b></td></tr>
       </tbody></table>
     <p style="margin-top:18px">Zahlbar innert ${Math.max(0, Math.round((new Date(inv.faellig||inv.datum) - new Date(inv.datum)) / 86400000))} Tagen,
@@ -5164,7 +5259,12 @@ function viewInvoice(){
   $("#invMwst").onchange   = e => upd({ mwstSatz:+e.target.value || 0 });
   $("#invDatum").onchange  = e => upd({ datum:e.target.value });
   $("#invFaellig").onchange= e => upd({ faellig:e.target.value });
-  $("#invNr").onchange     = e => upd({ nr:e.target.value.trim() });
+  $("#invNr").onchange     = e => {
+    const nr = e.target.value.trim();
+    if(S.invoices.some(i => i.id !== inv.id && i.nr === nr)
+       && !confirmBox(`Die Rechnungsnummer ${nr} ist bereits vergeben. Trotzdem verwenden?`)){ e.target.value = inv.nr; return; }
+    upd({ nr });
+  };
   $("#invNotiz").onchange  = e => upd({ notiz:e.target.value });
   $("#invBezahlt").onchange= e => upd({ bezahltAm:e.target.value, status:e.target.value ? "bezahlt" : inv.status });
   $("#invStatus").onchange = e => upd({ status:e.target.value,
@@ -5539,6 +5639,7 @@ async function rechnungPdfBlob(inv){
     pos.map(p => ({ cells:[p.text || "", String(p.menge ?? 1), chf(p.ansatz || 0), chf(posBetrag(p))] }))
       .concat([{ cells:["Zwischentotal", "", "", chf(sum.netto)], b:true }])
       .concat(inv.mwstSatz ? [{ cells:[`MwSt ${inv.mwstSatz} %`, "", "", chf(sum.mwst)] }] : [])
+      .concat(sum.rundung ? [{ cells:["Rundung", "", "", chf(sum.rundung)] }] : [])
       .concat([{ cells:["Total", "", "", "CHF " + chf(sum.total)], b:true, fill:[0.93,0.95,0.98] }]));
   const tage = Math.max(0, Math.round((new Date(inv.faellig || inv.datum) - new Date(inv.datum)) / 86400000));
   d.y -= 6;
@@ -5654,7 +5755,9 @@ function viewMail(){
   if(!S.clientId && S.clients.length) S.clientId = S.clients[0].id;
   const c = clientById(S.clientId);
   const jahr = S.jahr || S.settings.jahr;
-  if(!c){ M().innerHTML = '<div class="empty">Bitte zuerst einen Kunden erfassen.</div>'; return; }
+  if(!c){ M().innerHTML = `<div class="empty">Bitte zuerst einen Kunden erfassen.
+    <br><button class="btn-primary" id="n" style="margin-top:10px">+ Neuer Kunde</button></div>`;
+    $("#n").onclick = () => newClient(); return; }
   const tpl = TEMPLATES.find(t => t.id === (S.tpl || "anfordern")) || TEMPLATES[0];
   const { subj, body } = fillTemplate(tpl, c, jahr);
   M().innerHTML = `
@@ -5821,7 +5924,7 @@ function markeBind(){
     }catch(e){ toast(e.message); }
   };
   $("#logoPick").onclick = () => $("#logoFile").click();
-  $("#logoFile").onchange = e => e.target.files[0] && setzeLogo(e.target.files[0]);
+  $("#logoFile").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if(f) setzeLogo(f); };
   $("#logoDel").onclick = async () => {
     s.marke.logo = ""; await saveSettings(); applyBranding(); toast("Logo entfernt"); render();
   };
@@ -5868,7 +5971,7 @@ function markeBind(){
   };
   $("#mkImp").onclick = () => $("#mkFile").click();
   $("#mkFile").onchange = async e => {
-    const f = e.target.files[0]; if(!f) return;
+    const f = e.target.files[0]; e.target.value = ""; if(!f) return;
     try{
       const d = JSON.parse(await f.text());
       if(d.app !== "steuer-crm-marke") return toast("Kein gültiges Markenprofil");
@@ -6138,7 +6241,8 @@ function viewSettings(){
       <div><label>Bearbeiter/in (Unterschrift)</label><input id="sBearb" value="${esc(s.bearbeiter)}"></div>
       <div><label>E-Mail-Absender</label><input id="sEmail" value="${esc(s.email)}"></div>
       <div><label>Telefon</label><input id="sTel" value="${esc(s.telefon)}"></div>
-      <div><label>Standard-Kanton</label><input id="sKanton" value="${esc(s.kanton)}"></div>
+      <div><label>Standard-Kanton</label><select id="sKanton">${KANTONE.map(([k,n]) =>
+        `<option value="${k}" ${kantonCode(s.kanton)===k?"selected":""}>${k} – ${n}</option>`).join("")}</select></div>
       <div><label>Standard-Steuerjahr</label><select id="sJahr">${yearOptions(s.jahr)}</select></div>
       <div><label>Standard-Frist (Text)</label><input id="sFrist" value="${esc(s.frist)}"></div>
     </div>
@@ -6218,7 +6322,7 @@ function viewSettings(){
       Checklisten und Umbenennung übernehmen sie danach automatisch.</p>
     <div class="row">
       <select id="ktSel" style="width:auto">${KANTONE.map(([k,n]) =>
-        `<option value="${k}" ${(s.kanton||"ZH")===k?"selected":""}>${k} – ${n}</option>`).join("")}</select>
+        `<option value="${k}" ${(S.ktSel || kantonCode(s.kanton))===k?"selected":""}>${k} – ${n}</option>`).join("")}</select>
       <button id="ktEdit">Ziffern bearbeiten</button>
       <button id="ktExp">Profil exportieren</button>
       <button id="ktImp">Profil einlesen</button>
@@ -6292,7 +6396,7 @@ function viewSettings(){
 
   $("#saveSet").onclick = async () => {
     Object.assign(S.settings, { kanzlei:$("#sKanzlei").value.trim(), bearbeiter:$("#sBearb").value.trim(),
-      email:$("#sEmail").value.trim(), telefon:$("#sTel").value.trim(), kanton:$("#sKanton").value.trim(),
+      email:$("#sEmail").value.trim(), telefon:$("#sTel").value.trim(), kanton:$("#sKanton").value,
       jahr:+$("#sJahr").value, frist:$("#sFrist").value.trim() });
     await saveSettings(); toast("Einstellungen gespeichert"); render();
   };
@@ -6363,7 +6467,8 @@ function viewSettings(){
   };
 
   /* --- Kantons-Profile --- */
-  $("#ktEdit").onclick = () => kantonEditor($("#ktSel").value);
+  $("#ktSel").onchange = e => { S.ktSel = e.target.value; };
+  $("#ktEdit").onclick = () => { S.ktSel = $("#ktSel").value; kantonEditor(S.ktSel); };
   $("#ktExp").onclick = () => {
     const k = $("#ktSel").value;
     const prof = k === "ZH" ? Object.fromEntries(DOCTYPES.map(t => [t.id, t.ziffer]))
@@ -6373,7 +6478,7 @@ function viewSettings(){
   };
   $("#ktImp").onclick = () => $("#ktFile").click();
   $("#ktFile").onchange = async e => {
-    const f = e.target.files[0]; if(!f) return;
+    const f = e.target.files[0]; e.target.value = ""; if(!f) return;
     try{
       const d = JSON.parse(await f.text());
       if(d.app !== "steuer-crm-kanton") return toast("Kein gültiges Kantonsprofil");
@@ -6426,7 +6531,7 @@ function viewSettings(){
   $("#expJson").onclick = () => exportBackup(false);
   $("#expFull").onclick = () => exportBackup(true);
   $("#impJson").onclick = () => $("#impFile").click();
-  $("#impFile").onchange = e => importBackup(e.target.files[0]);
+  $("#impFile").onchange = e => { const f = e.target.files[0]; e.target.value = ""; importBackup(f); };
 
   /* --- Speicherplatz: rechtzeitig sehen, wenn es eng wird --- */
   (async () => {
@@ -6456,7 +6561,8 @@ function viewSettings(){
   $("#wipe").onclick = async () => {
     if(!confirmBox("Wirklich ALLE Daten löschen? Vorher ein Backup exportieren!")) return;
     if(!confirmBox("Letzte Warnung: alle Kunden, Dossiers und Dokumente werden gelöscht.")) return;
-    for(const st of ["clients","dossiers","docs","invoices","vergleiche"]) for(const r of await rawAll(st)) await rawDel(st, r.id);
+    /* Mit Löschvermerk, damit eine Synchronisation die Daten nicht vom anderen Gerät zurückholt */
+    for(const st of ["clients","dossiers","docs","invoices","vergleiche"]) for(const r of await rawAll(st)) if(!r.del) await dbDel(st, r.id);
     S.clients = []; S.dossiers = []; S.docs = []; S.invoices = []; S.vergleiche = [];
     toast("Alle Daten gelöscht"); go("dashboard");
   };
@@ -6491,6 +6597,7 @@ async function backupPayload(withFiles){
 }
 /* Backup inkl. Dateien als ZIP: backup.json + je Beleg eine Datei.
    Bei Passwort wird jeder Teil einzeln mit AES-GCM verschlüsselt.      */
+async function backupVermerken(){ S.settings.letztesBackup = today(); await saveSettings(); }
 async function exportBackupZip(pass){
   toast("Backup wird erstellt …");
   const data = await backupPayload(false);
@@ -6521,6 +6628,7 @@ async function exportBackupZip(pass){
   teile.unshift({ name:"backup.json", data:new TextEncoder().encode(JSON.stringify(kopf)) });
   const zip = await makeZip(teile);
   download(zip, `steuer-crm-backup_${today()}_mit-dateien${pass ? "_verschluesselt" : ""}.zip`);
+  await backupVermerken();
   toast(`Backup mit ${n} Belegen erstellt`);
 }
 async function exportBackup(withFiles){
@@ -6551,6 +6659,7 @@ async function exportBackup(withFiles){
     blob = new Blob([JSON.stringify(data, null, 1)], { type:"application/json" });
   }
   download(blob, `steuer-crm-backup_${today()}${withFiles ? "_mit-dateien" : ""}${pass ? "_verschluesselt" : ""}.json`);
+  await backupVermerken();
 }
 async function importBackup(file){
   if(!file) return;
@@ -6580,7 +6689,10 @@ async function importBackup(file){
     await dbPut("docs", rec);
   }
   if(data.settings){ S.settings = Object.assign(S.settings, data.settings); await saveSettings(); }
-  await loadAll(); toast("Backup eingelesen"); go("dashboard");
+  await loadAll();
+  const ohne = S.docs.filter(d => d.ohneDatei).length;
+  toast(ohne ? `Backup eingelesen – ${ohne} Beleg(e) ohne Datei (Stammdaten-Backup). Für die Dateien das ZIP-Backup einlesen.` : "Backup eingelesen");
+  go("dashboard");
 }
 
 async function importBackupZip(file){
@@ -7014,10 +7126,11 @@ async function afterUnlock(){
   ["click","keydown","mousemove","touchstart"].forEach(ev =>
     window.addEventListener(ev, touchIdle, { passive:true }));
 
+  try{ history.replaceState({ view:"dashboard" }, ""); }catch(e){}
   SEC.meta = await loadSecMeta();
   if(SEC.meta){ SEC.on = true; SEC.locked = true; showLock(); return; }   // erst entsperren
   await loadAll();
-  go("dashboard");
+  go("dashboard", {}, true);
 })();
 </script>
 </body>
